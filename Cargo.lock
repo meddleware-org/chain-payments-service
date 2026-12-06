@@ -274,7 +274,7 @@ dependencies = [
 
 [[package]]
 name = "chain-payments"
-version = "0.0.6"
+version = "0.0.7"
 dependencies = [
  "anyhow",
  "axum",
@@ -291,7 +291,7 @@ dependencies = [
 
 [[package]]
 name = "chain-payments-chain-sui"
-version = "0.0.6"
+version = "0.0.7"
 dependencies = [
  "access-gate-gateway-core",
  "anyhow",
@@ -306,7 +306,7 @@ dependencies = [
 
 [[package]]
 name = "chain-payments-core"
-version = "0.0.6"
+version = "0.0.7"
 dependencies = [
  "base64 0.23.1",
  "hex",
@@ -319,7 +319,7 @@ dependencies = [
 
 [[package]]
 name = "chain-payments-service"
-version = "0.0.6"
+version = "0.0.7"
 dependencies = [
  "access-gate-gateway-core",
  "anyhow",
@@ -347,7 +347,7 @@ dependencies = [
 
 [[package]]
 name = "chain-payments-store"
-version = "0.0.6"
+version = "0.0.7"
 dependencies = [
  "hex",
  "serde_json",

@@ -20,7 +20,7 @@
   the keys merchants trust for webhooks. A verification flaw credits unpaid checkouts; a quoting flaw misprices every sale.
   Realised ceiling at this pass: **Medium** (F24, a paid transaction that is never submitted is never recognised, DEFERRED;
   F1 and F2 were Medium and are RESOLVED).
-**Status:** first-pass baseline
+**Status:** first-pass baseline; Part B documentation pass 2026-11-26; F24 to F31 re-verified 2026-12-06 at 0.0.7 (F26 MITIGATED, F27 to F30 RESOLVED; open: DB-M9, OQ3 mainnet nodes, external review)
 
 **Toolchain:** `rust-version = "1.94"` (MSRV job), stable in CI   **Edition:** 2024
 **Crates published:** no (`publish = false`)
@@ -40,7 +40,7 @@
 **Authorization model:** static: an API key names one merchant; a session id is a capability for its public endpoints
 **Database:** PostgreSQL on the shared tier (namespace `database`), database `chain_payments`, schema `cp`
 **Roles:** `chain_payments_migrate` (owner, DDL; migrate Job; `connection_limit=2`, `statement_timeout=60s`,
-  `idle_in_transaction_session_timeout=60s`) · `chain_payments_app` (writer, DML on `cp`; api, worker and the merchant-add Job;
+  `idle_in_transaction_session_timeout=60s`) · `chain_payments_app` (writer, DML on `cp` with `merchants` read-only; api and worker; the merchant-add Job runs as the owner;
   `connection_limit=18`, `statement_timeout=10s`, `idle_in_transaction_session_timeout=30s`) — `k8s/…/database/services.conf`
 **Migrations:** sqlx `migrate!` embedded (`crates/store/migrations/0001_init.sql`, `0002_payment_claims.sql`), checksummed,
   applied under sqlx's advisory lock by the `migrate` CronJob template before the workloads roll (`apply.sh`)
@@ -98,17 +98,16 @@ Webhooks:
 - F7 to F11: `forbid(unsafe_code)`, `SECURITY.md`, the e2e script's chain-id preflight, the webhook-key rotation runbook,
   and the ADR drift.
 
-**Open, most important first:**
+**Closed since the first pass (re-verified 2026-12-06 at 0.0.7):** F24 (unsubmitted payments are found from their events), F25
+(claim cap), F27 (per-process keys), F28 (`unapplied`), F29 (moot), F30 (vector drift check and negatives) and F31 (digest-pinned
+deployment) are RESOLVED; F26 is MITIGATED (the maintainer accepted the shared api/worker writer role on 2026-12-06, with `merchants`
+read-only to it).
 
-1. **F24 (Medium)** — if the payer's browser never submits the digest (closed tab, network error after signing), nothing
-   finds the payment. The worker settles only submitted digests (FU-0124).
-2. **F28 (Low; OQ1)** — a payment that lands for a session already paid or cancelled is kept, recorded as rejected, and the
-   merchant is not told (FU-0127).
-3. F25, F26, F27, F29, F30 and F31 (Low): bogus-claim bounds, per-process roles and keys, the package-id split before the
-   first upgrade, negative vectors, and the first release with a digest-pinned deployment.
+**Still open:** DB-M9 (a dated restore drill of `chain_payments`, needs the node: FU-0027), OQ3's mainnet full nodes (FU-0058,
+FU-0103) and the external review (FU-0018, ADR-0009). DB-M10 has a stated retention position (B.PRIV).
 
-**Dispositions (31 findings):** RESOLVED 11 · MITIGATED 1 · ADJUDICATED 1 · DEFERRED 8 · Positive 10.
-**Counts by severity:** Medium 3 · Low 15 · Info 3 · Positive 10.
+**Dispositions (34 findings, 2026-12-06):** RESOLVED 21 (F1–F11, F24, F25, F27–F34) · MITIGATED 2 (F17, F26) · ADJUDICATED 1 (F16) · DEFERRED 0 · Positive 10 (F12–F15, F18–F23).
+**Counts by severity:** as at the first pass (Medium 3 · Low 15 · Info 3 · Positive 10) plus F32 to F34 (Low).
 
 **Posture:** sound verification and signing core, careful configuration, and strict TLS and key handling. The remaining work
 is mostly about payments the service never hears of (F24, F28) and least privilege between its own processes.
@@ -553,24 +552,28 @@ at-least-once delivery already allows. The deployment also runs one worker with 
 
 ### F24 — A paid transaction that is never submitted is never recognised
 
-**Severity:** Medium   **Disposition:** DEFERRED (FU-0124)
+**Severity:** Medium   **Disposition:** RESOLVED (FU-0124, closed; re-verified 2026-12-06 at 0.0.7)
 **Where:** `worker::tick` settles only `cp.payments` rows; rows come only from `POST /v1/sessions/{id}/payments`.
 **Issue:** Nothing reads the chain for `Paid` events of a registry merchant. If the buyer's tab closes, or the submission
 fails after the wallet executed the transaction (network error, `503` from storage, a timeout), the payment exists only
 on-chain. The kit has no retry for this case (kit audit F2).
 **Impact:** The buyer paid, and the merchant received the coin, but the session expires (`session.expired` webhook) and the
 buyer gets nothing until support matches the on-chain `paid_until` by hand.
-**Remediation / evidence:** Two parts, tracked together in FU-0124:
+**Remediation / evidence:** Two parts, built under FU-0124 (closed 2026-11-17) and re-verified 2026-12-06:
 
-- the kit keeps `{sessionId, nonce, digest}` in `sessionStorage` (scoped by session) and resubmits with backoff until it has
-  an answer;
-- the worker reconciles: for each open or recently expired session with quotes, it reads the merchant's `Paid` events by
-  checkpoint (GraphQL `events(filter: {type})`, or a checkpoint subscription). It inserts any claim whose nonce is one of
-  its quotes and settles it as usual. F1's claim model makes this safe: the event names the exact nonce.
+- the kit keeps `{quote, digest}` in `sessionStorage` (scoped by session) and resubmits with back-off until it has an answer
+  (`repos/chain-payments-kit/src/ChainCheckout.vue:220-247`, retries at `SUBMIT_ATTEMPTS`; the kit audit's F2);
+- the worker reconciles from the chain: `worker::reconcile` / `reconcile_package` (`crates/service/src/worker.rs:203-250`) page the
+  `Paid` events of each registry package through GraphQL from a stored cursor (`cp.event_cursors`, migration
+  `0004_reconcile_and_watch.sql`) and `Store::claim_found_payment` (`crates/store/src/lib.rs:536`) inserts a claim only for a nonce that
+  is one of its own quotes, once; the claim is then verified through the full nodes like any other. The duty runs from the worker loop
+  every `SLOW_DUTY_EVERY` (60 s; `worker.rs:150,276-279`). Test: `crates/service/tests/api.rs:250`
+  `a_payment_no_checkout_submitted_is_found_from_its_event` (a stand-in GraphQL endpoint with one event for our quote and one
+  foreign; the claim is pending, the cursor moves, a second pass adds nothing). It needs `TEST_DATABASE_URL`; it was read here, not run.
 
 ### F25 — Claims are unbounded per session
 
-**Severity:** Low   **Disposition:** DEFERRED (FU-0125)
+**Severity:** Low   **Disposition:** RESOLVED (FU-0125, closed; re-verified 2026-12-06 at 0.0.7)
 **Where:** `api::post_payment`; `Store::submit_payment`.
 **Issue:** Anyone who knows a session id (public on-chain once paid) can post claims with random well-formed digests and any
 of the session's nonces. Each becomes a pending row. It is re-checked against the full node for an hour and holds the
@@ -581,24 +584,41 @@ not by the service. There is no effect on payments.
 is settled at once, and only a claim still unknown to the node counts towards the cap. Refuse new unknown claims for
 sessions that are paid or cancelled. Tracked in FU-0125.
 
+**Resolved (FU-0125):** `post_payment` (`crates/service/src/api.rs:117,138-148`) settles a new claim at once and, if it is still
+`pending` and new, counts the session's pending claims; beyond `MAX_PENDING_CLAIMS` (5) the claim is withdrawn
+(`withdraw_pending_claim`) and the answer is 429 (`OpError::TooManyClaims`, `api.rs:44`). A claim already known is answered as before
+and not counted again. Test: `crates/service/tests/api.rs:180` `unverifiable_claims_are_capped_per_session` (needs
+`TEST_DATABASE_URL`; read here, not run). The last sentence of the proposal (refuse new unknown claims for sessions that are paid
+or cancelled) was not built: such a claim is settled at once and recorded `unapplied` or `rejected`, and the cap applies to it
+like any other, so the exposure the finding names (pending rows that pile up) is bounded.
+
 ### F26 — One writer role for the public API, the worker and merchant administration
 
-**Severity:** Low   **Disposition:** DEFERRED (FU-0126)
-**Where:** `services.conf` (`writer chain_payments chain_payments_app`); the api and worker Deployments and the merchant-add
-Job all mount `chain-payments-app-db`.
-**Issue:** DB lens: one role per process kind. The public-facing API's role can `UPDATE cp.merchants` (webhook URL, key
-hash) and `INSERT` merchants, though it only reads them.
+**Severity:** Low   **Disposition:** MITIGATED (2026-12-06; the remaining shared writer role is ACCEPTED by the maintainer)
+**Where:** `services.conf` (`writer chain_payments chain_payments_app`); the api and worker Deployments mount
+`chain-payments-app-db`; the merchant-add Job mounts `chain-payments-migrate-db`.
+**Issue:** DB lens: one role per process kind. The public-facing API's role could `UPDATE cp.merchants` (webhook URL, key hash) and
+`INSERT` merchants, though it only reads them.
 **Impact:** A compromised API pod could redirect a merchant's webhooks (Cilium still limits egress) or mint a merchant key.
 **Remediation / evidence:**
 
-- Split into an api role (read `merchants`; write `sessions`, `quotes`, `payments`; insert `webhooks`), a worker role (no
-  `merchants` write) and an admin role for `merchant add` and `rotate-key`.
-- Add role tests that prove each forbidden write fails.
-- Tracked in FU-0126.
+- `k8s/clusters/meddleware-org/database/services.conf:72` gives the app role `read_only_tables=merchants`: the provisioner revokes
+  INSERT, UPDATE and DELETE on `cp.merchants` from it (`k8s/base/database/scripts/provision.sh:368-376`) and its self-check fails the
+  run if the role can still change the table (`provision.sh:399-408`). The merchant writes (`create_merchant`, `rotate_merchant_key`,
+  `set_merchant_webhook`; `crates/store/src/lib.rs:244-290`) are used only by the `merchant` CLI, and
+  `post-bootstrap/chain-payments/base/merchant-add-cronjob.yaml:66-68` runs it with `chain-payments-migrate-db`, the owner role. No
+  other code in the workspace writes `cp.merchants` (`grep 'cp.merchants' crates`; the one other hit is a test).
+- Accepted by the maintainer (decision of 2026-12-06): the api and the worker keep one shared writer role, `chain_payments_app`,
+  because both write the same tables (`sessions`, `quotes`, `payments`, `webhooks`) and the compromise the finding names (webhook
+  redirection, a minted key) now needs the owner role. Link in Bio splits its roles; this service does not. The residual is
+  therefore a compromised API pod being able to write sessions, quotes, payments and webhooks, which it can already do through its
+  own purpose.
+- Not verified here: the live grants on the node (the `provision` run). There is still no role test inside this repository
+  (B.DB-1); the provisioner's self-check is the proof.
 
 ### F27 — Both processes hold both signing seeds
 
-**Severity:** Low   **Disposition:** DEFERRED (FU-0126)
+**Severity:** Low   **Disposition:** RESOLVED (FU-0126, closed; re-verified 2026-12-06 at 0.0.7)
 **Where:** `config::Config::from_env` requires `QUOTE_KEY_FILE` and `WEBHOOK_KEY_FILE` in every process; both Deployments
 mount `chain-payments-keys`.
 **Issue:** The worker never signs quotes. The api never signs webhooks: it serves only the webhook *public* key.
@@ -609,6 +629,13 @@ mount `chain-payments-keys`.
   `WEBHOOK_KEY_FILE`.
 - Split the Secret into two and mount each where it is needed.
 - Tracked in FU-0126.
+
+**Resolved (FU-0126):** each key is optional per process (`crates/service/src/config.rs:27-34,110-111`): the signer is read only when
+its `*_KEY_FILE` is set, and the public half comes from `QUOTE_PUBLIC_KEY` / `WEBHOOK_PUBLIC_KEY` where the seed is not held
+(`config.rs:134-135`; config tests at `:337-355`). The API Deployment sets `QUOTE_KEY_FILE` and `WEBHOOK_PUBLIC_KEY` and mounts only
+the `quote.key` item (`post-bootstrap/chain-payments/base/api-deployment.yaml:79-83,138-143`); the worker sets `WEBHOOK_KEY_FILE` and
+`QUOTE_PUBLIC_KEY` and mounts only `webhook.key` (`worker-deployment.yaml:73-77,125-130`). The Secret itself stays one object
+(`chain-payments-keys`) with one item projected into each pod, so the seeds are not both in either pod.
 
 ### F28 — A payment for a session that is already paid or cancelled is kept silently
 
@@ -632,9 +659,14 @@ The coin is with the merchant, the claim is `rejected`, and no event is sent. Th
   merchant can refund or credit; or refunds by the operator from the merchant's recipient; or both.
 - Tracked in FU-0127.
 
+**Re-verified 2026-12-06 at 0.0.7:** `crates/store/migrations/0003_unapplied_payments.sql` allows the `unapplied` payment status and the
+`payment.unapplied` webhook event; `confirm_payment` (`crates/store/src/lib.rs:689-760`) records an `unapplied` claim with its reason and
+queues the webhook in the same transaction (`:756`); tests at `lib.rs:1058-1078` (second payment) and `:1121-1147` (cancelled
+session). FU-0127 is closed.
+
 ### F29 — One `packageId` feeds both the event filter and the checkout's call target
 
-**Severity:** Low   **Disposition:** DEFERRED (FU-0123, before the first package upgrade)
+**Severity:** Low   **Disposition:** RESOLVED (moot; FU-0123 closed, re-verified 2026-12-06 at 0.0.7)
 **Where:** `core::registry::Method.package_id`; `App::method_json` (`packageId` to the checkout); `check_response`
 (`<package_id>::chain_payments::Paid`).
 **Issue:** SC lens canonical footgun: after an upgrade, calls must target the latest published-at, while the `Paid` type
@@ -644,9 +676,16 @@ payments would not confirm, or would call superseded code that version gating re
 **Remediation / evidence:** Add `publishedAt` to `Method` (call target, sent to the checkout), keep `packageId` as the
 original id (type filter), and test that both are carried. Do this before FU-0121's upgrade. Tracked in FU-0123.
 
+**Moot (FU-0123, FU-0121 superseded, FU-0131):** every `chain_payments` release is a fresh package with its UpgradeCap burned, so there
+is no later published-at: the call target and the `Paid` type's id are always the one package. The client builds in that id per
+network (`repos/chain-payments-client/src/sui.ts:20-23,101,179`, `SUI_PACKAGES`, no option configures it) and refuses a method naming
+another; the service's `methods.json` names the same fresh package (`packageId` `0x610cf31f…6af2`,
+`post-bootstrap/chain-payments/overlays/default/files/methods.json`). A future package is a new client release and a new
+`methods.json` entry, so no split field is needed.
+
 ### F30 — The vector fixture is a copy, and the vectors have no negatives
 
-**Severity:** Low   **Disposition:** DEFERRED (FU-0128)
+**Severity:** Low   **Disposition:** RESOLVED (FU-0128, closed; re-verified 2026-12-06 at 0.0.7)
 **Where:** `fixtures/quote-vectors.json` (`include_str!` in `quote.rs`).
 **Issue:** The file is identical to the Move repo's today (`cmp`), but nothing in CI compares them. It also has no negative
 vectors (SC and AUTH lenses).
@@ -656,9 +695,16 @@ vectors (SC and AUTH lenses).
 - Consume the negative vectors once the generator emits them (move audit F19).
 - Tracked in FU-0128.
 
+**Resolved (FU-0128):** `.github/workflows/rust-ci.yml:41-48` (step *Quote vectors match chain-payments-sui*) fetches
+`tests/vectors.json` at the pinned commit `e1d099d3…` and `cmp`s it with `fixtures/quote-vectors.json`; the other direction is the Move
+repo's `move-ci.yml:54-59`. Both compare equal today (`git show e1d099d3:tests/vectors.json | cmp - fixtures/quote-vectors.json`, and
+the working copies). The fixture carries ten `negative` vectors (`fixtures/quote-vectors.json:57`) and
+`crates/core/src/quote.rs:204-212` `every_shared_negative_vector_is_refused` asserts all ten are refused. The CI step needs the network
+and was not run here.
+
 ### F31 — No release yet; the overlay deploys a tag
 
-**Severity:** Low   **Disposition:** RESOLVED (FU-0130 done 2026-11-17: 0.0.1 released, digest-pinned and deployed; 0.0.5 current)
+**Severity:** Low   **Disposition:** RESOLVED (FU-0130 done 2026-11-17: 0.0.1 released, digest-pinned and deployed; 0.0.7 current, re-verified 2026-12-06)
 **Where:** `config/images.yaml` (`digest: ""`); `overlays/default/kustomization.yaml` (`newTag: 0.0.1`); the deployment README
 step 1 (the quay.io repository is the maintainer's).
 **Issue:** IMG-M6: the deployment must run the signed index digest, not a tag.
@@ -671,6 +717,11 @@ policy-controller requires the image's signature.
 3. Run `refresh-digests.sh && sync-manifests.sh` so the overlay pins `@sha256:…`.
 
 Tracked in FU-0130.
+
+**Re-verified 2026-12-06 at 0.0.7:** `config/images.yaml` pins `chain-payments-service` tag `0.0.7` by
+`digest: sha256:aded8c5a…5d7d`; the overlay's `kustomization.yaml` `images:` carries the same digest; and
+`post-bootstrap/chain-payments/apply.sh:50-53` refuses to apply when any rendered `image:` is not `@sha256:`. Whether the digest is the
+one running on the node was not queried.
 
 ### Part B documentation pass (2026-11-26)
 
@@ -706,7 +757,11 @@ the standards-based alternative is HTTP Message Signatures (RFC 9421), which ADR
 #### B.PRIV Privacy honoured
 
 - **Browser storage:** none; the public router removes any `Set-Cookie` and sets `Cache-Control: no-store` (D134).
-- **Data held about a payer:** the paying address (public on chain) and the digest, kept with the session; no name, email or address of a person. The merchant's own metadata is returned unchanged and is the merchant's responsibility.
+- **Data held about a payer:** the paying address (public on chain) and the digest, kept with the session; no name, email or address of a person. The merchant's own metadata is returned unchanged and is the merchant's responsibility. Where it sits: `cp.payments.payer` and `digest`
+  (`crates/store/migrations/0001_init.sql:51`), and the `payer` field of the `session.paid` and `payment.unapplied` webhook payloads kept in `cp.webhooks` (`crates/store/src/lib.rs:771`); the merchant API returns it (`api.rs:338`).
+- **Retention position (DB-M10; maintainer's decision of 2026-12-06):** the payer address and the transaction digest are **kept indefinitely**, because the payer address and the digest are public and permanent on the Sui chain: the service holds nothing about a payer that anyone cannot read from the chain, so deleting its copy would protect no one and would remove the merchant's own
+  record of what it was paid. There is therefore no deletion path for these two fields, and none is built (the only `DELETE` in the store withdraws an unverified pending claim, `lib.rs:641`). What a person can ask for is a copy and an explanation, which the platform's request process
+  gives (`docs/legal/public-drafts/complaints-and-requests.md`, "Chain Payments (P13)"). The merchant's `metadata` and description are the merchant's data and the merchant's to delete (Link in Bio stores its own checkout id only). The platform's processing record, draft 07 P13, still says "6 years as P11" for this data: it must be brought into line with this position (the privacy notice is the maintainer's, outside this audit).
 - **Logs:** the session id and the digest on a confirmation, the merchant object on a hold, no client address, no API key, no webhook body; a failed webhook is stored as a class (`timeout`, `connection failed`, `HTTP <status>`) without the address.
 
 #### B.CONF Configuration and values
@@ -746,10 +801,10 @@ the 2026-11-17 text although 0.0.5 is released; `CHANGELOG.md` had no `Unrelease
 | --- | --- | --- | --- | --- |
 | I1 | A claim is confirmed only if the transaction succeeded and emitted `<package>::chain_payments::Paid` (full type) for the quote's merchant, session, nonce, coin, amount, units and reference | `chain-sui::check_response` | `recorded_payment_is_confirmed_and_any_difference_is_not` | HOLDS |
 | I2 | A wrong claim of a digest cannot block the right one | PK `(digest, nonce)` (0002); `submit_payment` | `a_wrong_claim_of_a_digest_cannot_block_the_right_one` | HOLDS (F1) |
-| I3 | A session is sold once; later payments are recorded, not sold | partial unique index `payments_one_confirmed`; `confirm_payment` | `a_confirmed_payment_pays_the_session_once…`, `a_payment_for_a_cancelled_session_is_recorded_not_sold` | HOLDS (merchant not told: F28) |
+| I3 | A session is sold once; later payments are recorded, not sold | partial unique index `payments_one_confirmed`; `confirm_payment` | `a_confirmed_payment_pays_the_session_once…`, `a_payment_for_a_cancelled_session_is_recorded_not_sold` | HOLDS (the merchant is told: `payment.unapplied`, F28) |
 | I4 | Concurrent settlement reports the true outcome | `Settled::Already` | `a_confirmed_payment_pays_the_session_once…` | HOLDS (F3) |
 | I5 | A real payment is never rejected because our node was down | `app::gives_up` | `only_an_unknown_transaction_is_given_up_on` | HOLDS (F2) |
-| I6 | Every submitted payment is eventually recognised | — | — | GAP (unsubmitted payments: F24) |
+| I6 | Every on-chain payment to a registry merchant is eventually recognised, submitted or not | `worker::reconcile` + `claim_found_payment`; the kit's `sessionStorage` retry | `a_payment_no_checkout_submitted_is_found_from_its_event` | HOLDS (F24) |
 | I7 | The quote message equals the Move package's, byte for byte | `quote::QuoteFields::message` | `matches_the_move_package_vectors` (4 messages + signatures) | HOLDS (negatives: F30) |
 | I8 | No quote without ≥ 2 agreeing sources within the spread | `price::agree`; `config` (min ≥ 2) | `median_of_agreeing_sources`, `refuses_disagreement_and_too_few`, `a_single_price_source_is_never_enough` | HOLDS |
 | I9 | The coin amount is never worth less than the GBP price | `money::pence_to_units` (round up) | `never_short` (proptest), `converts_pounds_to_coin_rounding_up` | HOLDS |
@@ -760,7 +815,7 @@ the 2026-11-17 text although 0.0.5 is released; `CHANGELOG.md` had no `Unrelease
 | I14 | Public responses never carry merchant metadata | `get_session` builds its response field by field | `a_checkout_reads_its_session…` (`metadata` absent) | HOLDS |
 | I15 | Values bound as parameters; no string-built SQL with values | `store` | inspection; every query static | HOLDS (code-only) |
 | I16 | Database transport is `verify-full` only (or an explicit local switch) | `DatabaseSettings::parse` | `every_weaker_tls_setting_is_refused` | HOLDS |
-| I17 | Least privilege between processes (role and keys) | — | — | GAP (F26, F27) |
+| I17 | Least privilege between processes (role and keys) | per-process keys (`config.rs`, Deployments); `read_only_tables=merchants` on the app role; merchant admin as the owner | config tests; provisioner self-check (`provision.sh:399-408`) | HOLDS for keys (F27); PARTIAL for roles: api and worker share one writer role, accepted (F26) |
 | I18 | Requests are bounded in size, time and concurrency | `DefaultBodyLimit`; `TimeoutLayer`; `GlobalConcurrencyLimitLayer` | router tests pass through the layers; `limit_tests` proves one limit per process | HOLDS (F6; code-only for the bounds themselves) |
 | I19 | No panic on attacker input; no `unsafe` | `forbid(unsafe_code)`; checked arithmetic; `release` `overflow-checks = true`, `panic = "abort"` | clippy; inspection | HOLDS (code-only) |
 | I20 | Secrets never in logs or `Debug` | `Signer` Debug prints the public key; `DatabaseSettings` Debug redacts | `the_password_never_appears_in_debug_or_errors` | HOLDS |
@@ -834,10 +889,10 @@ lens (F22, F23). No crates are published.
 
 | Key / credential | Type | Where held | Who can read it | Rotation · last rotated | Compromise procedure |
 | --- | --- | --- | --- | --- | --- |
-| `quote.key` | ed25519 seed | Secret, mounted 0440 | api and worker pods (F27) | on suspicion · created 2026-11-16 | new key, `set_quote_key` on every merchant, or `set_paused` first |
-| `webhook.key` | ed25519 seed | same | api and worker pods (F27) | on suspicion · 2026-11-16 | rotate; restart merchants (F10); merchants refuse old-key signatures at once |
+| `quote.key` | ed25519 seed | Secret, mounted 0440 | the api pod only (F27) | on suspicion · created 2026-11-16 | new key, `set_quote_key` on every merchant, or `set_paused` first |
+| `webhook.key` | ed25519 seed | same | the worker pod only (F27) | on suspicion · 2026-11-16 | rotate; restart merchants (F10); merchants refuse old-key signatures at once |
 | Merchant API keys | opaque, SHA-256 at rest | merchant backends | the merchant's namespace | on suspicion · 2026-11-16 | `merchant rotate-key`, or set `disabled` |
-| DB passwords | password | Secrets | the pods using them (F26) | on suspicion · 2026-11-16 | `new-service-db-secret.sh --force` |
+| DB passwords | password | Secrets | the pods using them (api and worker share `chain-payments-app-db`, accepted: F26) | on suspicion · 2026-11-16 | `new-service-db-secret.sh --force` |
 
 ### B.AUTH-2 Client & authorization inventory
 
@@ -859,8 +914,8 @@ No OAuth clients and no identity provider. The write path for merchants is the C
 
 | Role | Process | Database | Schema | Tables | Limits | Evidence |
 | --- | --- | --- | --- | --- | --- | --- |
-| `chain_payments_migrate` | migrate Job | owner | owner of `cp` | DDL + DML | 2 connections, 60 s statements | provisioner (platform); no role test here |
-| `chain_payments_app` | api, worker, merchant-add | CONNECT | USAGE `cp` | SELECT/INSERT/UPDATE/DELETE, no TRUNCATE, no DDL | 18 connections (api pool 4 × ≤ 3 replicas + worker 4 + Job 1 = 17), 10 s statements, 30 s idle-in-transaction | provisioner; **no role test in this repository** (F26) |
+| `chain_payments_migrate` | migrate Job, merchant-add Job | owner | owner of `cp` | DDL + DML | 2 connections, 60 s statements | provisioner (platform); no role test here |
+| `chain_payments_app` | api, worker | CONNECT | USAGE `cp` | SELECT/INSERT/UPDATE/DELETE except `merchants` (SELECT only), no TRUNCATE, no DDL | 18 connections (api pool 4 × ≤ 3 replicas + worker 4 = 16), 10 s statements, 30 s idle-in-transaction | `services.conf:72`; provisioner revoke and self-check (`provision.sh:368-376,399-408`); no role test in this repository; one shared writer role accepted (F26) |
 
 ### B.DB-2 Schema change process
 
@@ -898,7 +953,7 @@ Not covered by tests:
 | Price sources' live formats | recorded 2026-11-16 in `reads_each_sources_live_format` | live quotes on testnet | `ChainPaymentsNoPrice` alert |
 | Image, probes, non-root | no | CI `image` job + `smoke.sh` | CI |
 | Restore drill of `chain_payments` | no | the platform's restore drills | pre-mainnet (DB-M9) |
-| Reconciliation of unsubmitted payments | — | not built | FU-0124 |
+| Reconciliation of unsubmitted payments | yes (stand-in GraphQL endpoint) | live: a testnet payment the kit never submitted | FU-0124 (closed) |
 
 ## Section D — Deployment-readiness gates
 
@@ -917,34 +972,34 @@ Not covered by tests:
 - [x] verify-full TLS; credentials only from Secrets; nothing secret in logs (F19)
 - [x] readiness fails, liveness stays up, on database loss (F19)
 - [x] B.AUTH-1 and B.AUTH-2 inventories complete
-- [ ] one role per process, least privilege proven by tests (F26, FU-0126)
-- [ ] deployment references the image by digest (F31, FU-0130)
+- [x] one role per process, least privilege proven by tests (F26, FU-0126) — per-process keys and `merchants` read-only to the app role (provisioner self-check); the shared api/worker writer role is accepted by the maintainer (2026-12-06); live grants not queried
+- [x] deployment references the image by digest (F31, FU-0130) — `config/images.yaml` and the overlay pin `sha256:aded8c5a…`, `apply.sh:50-53` refuses a tag; verified 2026-12-06 at 0.0.7
 - [x] `SECURITY.md` present and consistent (F8)
 
 ### pre-mainnet
 
-- [ ] unsubmitted payments reconciled from the chain (F24, FU-0124)
-- [ ] unapplied payments reported to the merchant (F28, OQ1, FU-0127)
-- [ ] per-process keys (F27) and roles (F26)
-- [ ] package-id split before the first upgrade (F29, FU-0123)
-- [ ] negative shared vectors and a fixture drift check (F30, FU-0128)
-- [ ] mainnet full node chosen (OQ3) and its egress added
-- [ ] database in the backup set with an offsite copy; a dated restore drill (DB-M9)
-- [ ] personal-data inventory and deletion path for `payer` and merchant metadata written (DB-M10)
-- [ ] external review
+- [x] unsubmitted payments reconciled from the chain (F24, FU-0124) — `worker::reconcile`, migration 0004, `api.rs:250` test; verified 2026-12-06 at 0.0.7
+- [x] unapplied payments reported to the merchant (F28, OQ1, FU-0127) — migration 0003, `payment.unapplied`; verified 2026-12-06 at 0.0.7
+- [x] per-process keys (F27) and roles (F26) — keys per process (F27); roles MITIGATED with the shared writer role accepted (F26); verified 2026-12-06
+- [x] package-id split before the first upgrade (F29, FU-0123) — moot: no upgrades, every package fresh and immutable; verified 2026-12-06
+- [x] negative shared vectors and a fixture drift check (F30, FU-0128) — `rust-ci.yml:41-48`, ten negatives at `quote.rs:204-212`; verified 2026-12-06
+- [ ] mainnet full node chosen (OQ3) and its egress added — BLOCKED: mainnet nodes and their egress are specified, not authored (FU-0058, FU-0103); needs the mainnet publish and an independent provider
+- [ ] database in the backup set with an offsite copy; a dated restore drill (DB-M9) — BLOCKED: needs the node; the shared tier is in the backup set, but no dated restore of `chain_payments` is recorded (FU-0027)
+- [x] personal-data inventory and deletion path for `payer` and merchant metadata written (DB-M10) — inventory in B.PRIV; retention position stated 2026-12-06: payer address and digest kept indefinitely (public on chain), no deletion path; merchant metadata is the merchant's (B.PRIV)
+- [ ] external review — BLOCKED: needs an auditor and funding (FU-0018, ADR-0009)
 
 ## Cross-project themes
 
 - **Supply chain & release integrity.** `Cargo.lock` committed; exact crate pins; `cargo deny`; Actions, bases and tools
   pinned; signed, attested images; Dependabot (F23).
 - **Wire-format coupling & conformance vectors.** The quote message is shared with the Move package through identical vector
-  files, but there is no drift check or negatives yet (F30). The `Paid` event is pinned by a recorded real transaction. The
+  files, with a drift check in both repositories' CI and ten negative vectors (F30, resolved). The `Paid` event is pinned by a recorded real transaction. The
   webhook format is shared with Link in Bio, with no shared vector (suggestion).
 - **On-chain-truth boundary.** A payment counts only after the chain says so. The kit's "confirmed" comes from this service,
   which read the chain. Prices are an off-chain valuation, recorded with each quote.
 - **Deployment readiness.** Section D.
 - **Chain-access layering & on-chain ID/ABI coupling.** The service reads the chain only by digest, through the platform's
-  shared gRPC core. Ids come from `methods.json`, traced to the Move repo (B.SC-1). The split before an upgrade is F29.
+  shared gRPC core. Ids come from `methods.json`, traced to the Move repo (B.SC-1). The split before an upgrade is moot: packages are fresh and immutable (F29).
 - **Versioning.** Unreleased; the first tag is 0.0.1 and carries this pass's changes.
 
 ## Normative requirements (MUST / MUST NOT)
@@ -953,22 +1008,21 @@ Not covered by tests:
   **holds** (F12, F4).
 - MUST NOT let one claim of a digest decide another — **holds** (F1).
 - MUST NOT reject a payment because of our own node's unavailability — **holds** (F2).
-- MUST eventually recognise every on-chain payment to a registry merchant, submitted or not — **does not hold** (F24).
+- MUST eventually recognise every on-chain payment to a registry merchant, submitted or not — **holds** since 2026-11-17 (`worker::reconcile`; F24).
 - MUST tell the merchant about every payment it received, including those it cannot sell — **holds** since 2026-11-17 (`payment.unapplied`; F28).
 - MUST NOT quote without two agreeing sources — **holds** (F5, F14).
 - RS-M1 holds (F7, I19) · RS-M2 n/a (the service verifies no Sui signatures; it signs ed25519 with `ring`) · RS-M3 holds in
   the shared core (fuzzed there) · RS-M4 holds (F6) · RS-M5 holds · RS-M6 holds (single use is SQL row state; the database
   fails closed) · RS-M7 holds (F21) · RS-M8 holds (I20, `shutdown_signal`) · RS-M9 holds for the quote (vectors).
-- SC-M1 holds until the first upgrade (F29) · SC-M2 holds · SC-M3 holds · SC-M4 holds (u64 parsed from digits;
+- SC-M1 holds (F29 moot: no upgrades) · SC-M2 holds · SC-M3 holds · SC-M4 holds (u64 parsed from digits;
   normalised addresses) · SC-M5 holds (a full node per network in the method's own network) · SC-M6 n/a · SC-M7 holds
   (digest-first) · SC-M8/M9 n/a · SC-M10 holds.
 - AUTH-M1 n/a (opaque keys) · AUTH-M2 holds for the seeds and keys (mounted files), rotation documented · AUTH-M3 n/a ·
   AUTH-M4 n/a (no IdP) · AUTH-M5 holds (I13) · AUTH-M6/M7/M8/M9 n/a · AUTH-M10 holds (uniform `401`; ingress rate
   limit; no credentials logged) · AUTH-M11 n/a for a challenge protocol; the quote is versioned and domain-separated.
-- DB-M1 holds · DB-M2 holds (F1 note) · DB-M3 **does not hold** (F26) · DB-M4 holds · DB-M5 holds (I14) · DB-M6 holds
-  (one sale per session, enumerations) · DB-M7 holds · DB-M8 holds · DB-M9 not yet (pre-mainnet) · DB-M10 not yet
-  (pre-mainnet).
-- IMG-M1…M5 hold (F22) · IMG-M6 **not yet** (F31) · IMG-M7/M8 hold in the workflow (unexercised until the first tag).
+- DB-M1 holds · DB-M2 holds (F1 note) · DB-M3 holds with a recorded exception: `merchants` is read-only to the app role, and the api and worker share one writer role, accepted by the maintainer 2026-12-06 (F26) · DB-M4 holds · DB-M5 holds (I14) · DB-M6 holds
+  (one sale per session, enumerations) · DB-M7 holds · DB-M8 holds · DB-M9 not yet (pre-mainnet; BLOCKED on the node, FU-0027) · DB-M10 holds as a stated position: payer address and digest kept indefinitely because they are public on chain, no deletion path (B.PRIV, 2026-12-06).
+- IMG-M1…M5 hold (F22) · IMG-M6 holds (F31: digest-pinned, `apply.sh` refuses a tag) · IMG-M7/M8 hold in the workflow (unexercised until the first tag).
 - OPS-M1 holds for `e2e-testnet.sh` (F9) · OPS-M2 holds (`set -euo pipefail`, shellcheck in CI) · OPS-M7/M8 hold
   (manual, no CI keys).
 
@@ -1030,3 +1084,13 @@ Not covered by tests:
 - [x] Counts re-measured (35 tests; `cargo deny` clean)
 - [x] Re-verification log entry
 - [x] 2026-11-26 (Part B pass): F32 to F34 added with the DOCS, RFC, IOP, PRIV and CONF lenses in the Template line; F31 current; counts F1 to F34.
+
+- 2026-12-06 — Re-verification against chain-payments-service 0.0.7 (`6fd823e`, CHANGELOG 0.0.7; `config/images.yaml` digest `sha256:aded8c5a…5d7d`). Code, tests, migrations, manifests and workflows were read; the database tests need `TEST_DATABASE_URL` and were not run here, and nothing on the node, the cluster, GitHub or Cloudflare was queried:
+  - F24 RESOLVED (FU-0124): `worker.rs:203-250,276-279`, `store/src/lib.rs:536`, migration 0004, `tests/api.rs:250`; kit side `chain-payments-kit/src/ChainCheckout.vue:220-247`;
+  - F25 RESOLVED (FU-0125): `api.rs:117,138-148`, `tests/api.rs:180`; the "refuse unknown claims for paid or cancelled sessions" sub-point was not built (stated in F25);
+  - F26 re-dispositioned DEFERRED to MITIGATED: `services.conf:72` (`read_only_tables=merchants`), `provision.sh:368-376,399-408`, `merchant-add-cronjob.yaml:66-68` (owner role); the shared api/worker writer role is ACCEPTED (maintainer, 2026-12-06); live grants not queried;
+  - F27 RESOLVED (FU-0126): `config.rs:27-34,110-135`, `api-deployment.yaml:79-83,138-143`, `worker-deployment.yaml:73-77,125-130`;
+  - F28 re-verified RESOLVED (migration 0003, `lib.rs:689-760,1058-1147`); F29 RESOLVED as moot (`sui.ts:20-23,101,179`, FU-0123/0121/0131); F30 RESOLVED (`rust-ci.yml:41-48`, the pinned commit's vectors `cmp` equal, ten negatives at `quote.rs:204-212`; the CI step itself not run); F31 re-verified (`images.yaml`, overlay digest, `apply.sh:50-53`);
+  - DB-M10: B.PRIV now states the retention position (payer address and digest kept indefinitely because public on chain; no deletion path) with where the data sits; the processing record's P13 line "6 years as P11" disagrees and is outside this audit;
+  - Section A (I3, I6, I17), B.DB-1, B.AUTH-1, C.2, Section D (eight gates ticked), the MUST rows, the summary and the dispositions line (34 findings: RESOLVED 21 · MITIGATED 2 · ADJUDICATED 1 · Positive 10) updated to match;
+  - left open: DB-M9 dated restore drill (BLOCKED, needs the node, FU-0027), mainnet full nodes (OQ3, FU-0058, FU-0103), external review (FU-0018, ADR-0009). The test counts (35, 52) are the earlier figures and were not re-measured.

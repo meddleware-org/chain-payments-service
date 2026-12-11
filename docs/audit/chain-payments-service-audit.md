@@ -735,6 +735,7 @@ and the live testnet script were not run here (no container daemon, no database,
 
 | Standard | Where | Evidence |
 | --- | --- | --- |
+| Problem details for HTTP APIs, RFC 9457: every error is `application/problem+json` (`type` `about:blank`, `title`, `status`, `detail`) and keeps the members the API sent before as extensions (workspace decision D178, 2026-12-11) | `crates/service/src/api.rs` (`error`) | the conflict assertion in `crates/service/tests/api.rs` |
 | HTTP semantics, RFC 9110: methods, status codes, `Authorization: Bearer` (RFC 6750 form, an API key rather than an OAuth token), `OPTIONS` preflight | `api.rs` | `merchant_api_needs_a_key_and_validates` and the other API tests |
 | JSON, RFC 8259, and timestamps, RFC 3339 (`crate::rfc3339`) | `api.rs`, `lib.rs` | the API tests |
 | EdDSA (ed25519), RFC 8032: quotes and webhooks are signed with it (`ring`) | `core/src/quote.rs`, `webhook.rs` | `round_trip_and_tampering`, the shared quote vectors |

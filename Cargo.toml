@@ -21,7 +21,7 @@ chain-payments-store = { path = "crates/store" }
 chain-payments-service = { path = "crates/service" }
 
 # The platform's shared gRPC-web client and protobuf reader (one implementation for the whole platform).
-access-gate-gateway-core = "=0.0.33"
+access-gate-gateway-core = "=0.0.39"
 # PostgreSQL with rustls (ring) for TLS; runtime-checked queries and embedded migrations.
 sqlx = { version = "=0.9.1", default-features = false, features = ["postgres", "runtime-tokio", "tls-rustls-ring-webpki", "macros", "migrate", "json", "time", "uuid"] }
 # The HTTP server and routing.

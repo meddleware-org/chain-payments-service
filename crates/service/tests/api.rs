@@ -230,9 +230,16 @@ async fn a_merchant_changed_on_chain_gets_no_quotes() {
         )
         .await
         .unwrap();
-    let (st, _, e) = call(p.clone(), quote()).await;
+    let (st, h, e) = call(p.clone(), quote()).await;
     assert_eq!(st, StatusCode::CONFLICT);
     assert!(e["error"].as_str().unwrap().contains("pending"), "{e}");
+    // The answer is an RFC 9457 problem document that also keeps the older `error` member.
+    assert_eq!(h[header::CONTENT_TYPE], "application/problem+json");
+    assert_eq!(
+        (e["type"].as_str(), e["title"].as_str(), e["status"].as_u64()),
+        (Some("about:blank"), Some("Conflict"), Some(409))
+    );
+    assert_eq!(e["detail"], e["error"]);
     // Back to normal: quotes again.
     app.store
         .record_merchant_watch("0x30b6", "0xa1", None, "aa", false, false, false, time::OffsetDateTime::now_utc())

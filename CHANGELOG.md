@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+## [0.0.9] - 2026-12-11
+
+- Every API error is an RFC 9457 problem document (`application/problem+json`: `type` `about:blank`, `title`, `status`, `detail`); `error` stays as an extension member with the same message, so `@meddleware/chain-payments-client` and the checkout are unchanged (workspace decision D178).
+
 ## [0.0.8] - 2026-12-10
 
 - The runtime base is the distroless `cc-debian13:nonroot` rebuild `sha256:14722696…` (glibc 2.41-12+deb13u6): it fixes CVE-2026-136270 in `libc6`, which the image scan refused in the previous base.

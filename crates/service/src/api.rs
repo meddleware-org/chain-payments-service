@@ -29,9 +29,23 @@ pub const MAX_CONCURRENT_REQUESTS: usize = 64;
 /// Longest a request may take: a quote waits for the price sources (6 s) and a payment for the full node (10 s).
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// A JSON error answer: `{ "error": message }` with the status.
+/// An error answer: an RFC 9457 problem document (`application/problem+json`; `type` `about:blank`, `title` the status phrase, `status`, `detail` the
+/// message) that also carries `error` (the same message), the member this API has always sent, so `@meddleware/chain-payments-client` keeps working
+/// (workspace decision D178).
 fn error(status: StatusCode, msg: &str) -> Response {
-    (status, Json(json!({ "error": msg }))).into_response()
+    let body = json!({
+        "type": "about:blank",
+        "title": status.canonical_reason().unwrap_or("Error"),
+        "status": status.as_u16(),
+        "detail": msg,
+        "error": msg,
+    });
+    let mut response = (status, Json(body)).into_response();
+    // `Json` sets `application/json`; a problem document has its own media type (RFC 9457 section 6.1).
+    response
+        .headers_mut()
+        .insert(axum::http::header::CONTENT_TYPE, axum::http::HeaderValue::from_static("application/problem+json"));
+    response
 }
 
 impl IntoResponse for OpError {
